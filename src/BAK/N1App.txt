@@ -1,0 +1,974 @@
+import React, { useState, useEffect, useRef } from "react";
+import { BrowserRouter as Router, Routes, Route, Navigate, Link } from "react-router-dom";
+
+/**********************
+ * N1app.jsx — v1.0 (tagged)
+ * - Lobby status shows "SESSION STARTED" / "SESSION ENDED"
+ * - Doctor actions (Start/End/Next/Previous/Recall/Custom) trigger chime immediately
+ * - Dev controls removed from Lobby
+ **********************/
+// before:
+// import { BrowserRouter as Router, Routes, Route, Navigate, Link } from 'react-router-dom';
+// ...
+// <Router>
+
+//import { BrowserRouter as Router, Routes, Route, Navigate, Link } from 'react-router-dom';
+
+export default function N1App() {
+  return (
+    <Router basename="/N1">
+      <TopNav />
+      <Routes>
+        <Route path="/lobby" element={<Lobby />} />
+        <Route
+          path="/superadmin"
+          element={
+            <Guard role="SUPERADMIN">
+              <SuperAdminPortal />
+            </Guard>
+          }
+        />
+        <Route
+          path="/admin"
+          element={
+            <Guard role="ADMIN">
+              <AdminPortal />
+            </Guard>
+          }
+        />
+        <Route
+          path="/doctor"
+          element={
+            <Guard role="DOCTOR">
+              <DoctorPortal />
+            </Guard>
+          }
+        />
+        <Route path="/login" element={<LoginPage />} />
+        <Route path="/" element={<Navigate to="/lobby" replace />} />
+        <Route path="*" element={<Navigate to="/lobby" replace />} />
+      </Routes>
+    </Router>
+  );
+}
+
+
+const APP_VERSION = "1.0";
+const ROOM_IDS = ["R01", "R02", "R03", "R04", "R05"];
+const STORAGE_KEY = "n1_state_v1";
+const API_URL = "/N1/api.php";
+
+
+/* -------------------- PHP -------------------- */
+
+
+async function fetchServerState() {
+  const res = await fetch(`${API_URL}?action=get`, { cache: "no-store" });
+  return ensureSchema(await res.json());
+}
+async function pushServerState(next) {
+  await fetch(`${API_URL}?action=set`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(next),
+  });
+}
+
+
+
+/* -------------------- State schema -------------------- */
+function ensureSchema(state) {
+  const s = state || {};
+  return {
+    assigned: s.assigned || Object.fromEntries(ROOM_IDS.map((r) => [r, null])),
+    sessions: s.sessions || Object.fromEntries(ROOM_IDS.map((r) => [r, null])),
+    nowServing: s.nowServing || Object.fromEntries(ROOM_IDS.map((r) => [r, null])),
+    upNext: s.upNext || Object.fromEntries(ROOM_IDS.map((r) => [r, null])),
+    queues: s.queues || Object.fromEntries(ROOM_IDS.map((r) => [r, []])),
+    customCall: s.customCall || Object.fromEntries(ROOM_IDS.map((r) => [r, null])),
+    status: s.status || Object.fromEntries(ROOM_IDS.map((r) => [r, "AVAILABLE"])),
+    doctorDirectory: s.doctorDirectory || {},
+    roomCredentials:
+      s.roomCredentials ||
+      Object.fromEntries(
+        ROOM_IDS.map((r) => [
+          r,
+          { username: `room_${r.toLowerCase()}`, password: `room_${r.toLowerCase()}` },
+        ])
+      ),
+    chime:
+      s.chime || {
+        enabled: true,
+        doNotDisturb: false,
+        dndStart: "22:00",
+        dndEnd: "07:00",
+        minGapSec: 3,
+        volume: 0.2,
+      },
+  };
+}
+function loadState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return ensureSchema(raw ? JSON.parse(raw) : {});
+  } catch {
+    return ensureSchema({});
+  }
+}
+//function saveState(next, audit) {
+//  localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+//  try {
+//    const bc = new BroadcastChannel("n1_sync");
+//    bc.postMessage({ type: "state_updated", audit });
+//    bc.close();
+//  } catch {}
+//}
+
+function saveAndSync(next, audit) {
+  saveState(next, audit);       // keep local for this tab
+  pushServerState(next).catch(()=>{}); // sync to server for other devices
+  setState(next);
+}
+
+/* -------------------- Chime (instant) -------------------- */
+function useChime(settings) {
+  const ctxRef = useRef(null);
+  const lastRef = useRef(0);
+
+  useEffect(() => {
+    const prime = () => {
+      if (!ctxRef.current) {
+        try {
+          ctxRef.current = new (window.AudioContext || window.webkitAudioContext)();
+        } catch {}
+      }
+    };
+    window.addEventListener("click", prime, { once: true });
+    window.addEventListener("keydown", prime, { once: true });
+    return () => {};
+  }, []);
+
+  const inQuietHours = () => {
+    if (!settings) return false;
+    if (settings.doNotDisturb) return true;
+    const toMin = (hhmm) => {
+      const [h, m] = (hhmm || "0:0").split(":").map(Number);
+      return h * 60 + (m || 0);
+    };
+    const s = toMin(settings.dndStart),
+      e = toMin(settings.dndEnd);
+    const now = new Date();
+    const mins = now.getHours() * 60 + now.getMinutes();
+    if (s === e) return false;
+    if (s < e) return mins >= s && mins < e;
+    return mins >= s || mins < e;
+  };
+
+  // play(type, {force:true}) bypasses rate-limit/quiet hours for explicit Doctor interactions
+  const play = (type = "CALLING", opts = {}) => {
+    if (!settings?.enabled) return;
+    if (!opts.force && inQuietHours()) return;
+    const now = Date.now();
+    if (!opts.force && now - lastRef.current < (settings?.minGapSec ?? 3) * 1000) return;
+    lastRef.current = now;
+    try {
+      if (!ctxRef.current) ctxRef.current = new (window.AudioContext || window.webkitAudioContext)();
+      const ctx = ctxRef.current;
+      const vol = ctx.createGain();
+      vol.gain.value = settings?.volume ?? 0.2;
+      vol.connect(ctx.destination);
+      const beep = (t, f) => {
+        const o = ctx.createOscillator();
+        o.type = "sine";
+        o.frequency.value = f;
+        o.connect(vol);
+        o.start(t);
+        o.stop(t + 0.15);
+      };
+      const t0 = ctx.currentTime + 0.01;
+      beep(t0, type === "RECALL" ? 980 : 880);
+      if (type === "RECALL") beep(t0 + 0.25, 980);
+    } catch {}
+  };
+  return play;
+}
+
+/* -------------------- Lobby (public) -------------------- */
+function Lobby() {
+  //const [state, setState] = useState(loadState());
+  const [state, setState] = useState(ensureSchema());
+useEffect(() => { fetchServerState().then(setState); }, []);
+
+  const [nowStr, setNowStr] = useState(new Date().toLocaleTimeString());
+
+//  useEffect(() => {
+//    const t = setInterval(() => setNowStr(new Date().toLocaleTimeString()), 1000);
+//    return () => clearInterval(t);
+//  }, []);
+
+useEffect(() => {
+  const t = setInterval(async () => setState(await fetchServerState()), 2000);
+  return () => clearInterval(t);
+}, []);
+
+
+
+
+
+  useEffect(() => {
+    const onStorage = (e) => {
+      if (e.key === STORAGE_KEY) setState(loadState());
+    };
+    window.addEventListener("storage", onStorage);
+    let bc;
+    let poll;
+    try {
+      bc = new BroadcastChannel("n1_sync");
+      bc.onmessage = () => setState(loadState());
+    } catch {}
+    poll = setInterval(() => setState(loadState()), 2000);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      if (bc) bc.close();
+      clearInterval(poll);
+    };
+  }, []);
+
+  const rows = ROOM_IDS.filter((id) => state.assigned[id]).map((id) => ({
+    id,
+    doctor: state.assigned[id],
+    status: state.status[id],
+    now: state.customCall[id] ?? state.nowServing[id],
+    next: state.upNext[id],
+    queueLen: (state.queues[id] || []).length,
+  }));
+
+  return (
+    <div className="min-h-screen w-full bg-black text-white">
+      <div className="w-full bg-blue-600 px-4 py-3 flex items-center justify-between">
+        <div className="text-xl font-semibold tracking-wide">N1 Lobby</div>
+        <div className="text-sm opacity-90">{nowStr}</div>
+      </div>
+
+      <div className="max-w-6xl mx-auto p-4">
+        <div className="grid grid-cols-12 border-b border-white/20 pb-2 mb-3">
+          <div className="col-span-3 text-lg font-bold">ROOM</div>
+          <div className="col-span-6 text-lg font-bold">DOCTOR / DEPARTMENT</div>
+          <div className="col-span-3 text-lg font-bold">TOKEN</div>
+        </div>
+
+        {rows.length === 0 ? (
+          <div className="text-center py-16 text-white/70">No rooms are currently assigned.</div>
+        ) : (
+          <div className="space-y-3">
+            {rows.map((r) => (
+              <div
+                key={r.id}
+                className="grid grid-cols-12 items-center rounded-2xl border border-white/10 p-4 bg-white/5"
+              >
+                <div className="col-span-3">
+                  <div className="text-2xl font-extrabold tracking-wider">{r.id}</div>
+                  <div className="mt-1 text-white/70 text-sm">Status: {r.status}</div>
+                </div>
+                <div className="col-span-6">
+                  <div className="text-2xl font-semibold leading-tight">{r.doctor?.name}</div>
+                  <div className="text-white/80">{r.doctor?.department || "General"}</div>
+                </div>
+                <div className="col-span-3">
+                  <div className="text-4xl font-black">{r.now ?? "—"}</div>
+                  <div className="mt-1 text-lg">
+                    {r.next ? (
+                      <span className="text-yellow-300">Up Next: {r.next}</span>
+                    ) : (
+                      <span className="text-white/50">Up Next: —</span>
+                    )}
+                  </div>
+                  <div className="text-sm text-white/70">Waiting: {r.queueLen}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* -------------------- Admin Portal -------------------- */
+function AdminPortal() {
+ // const [state, setState] = useState(ensureSchema(loadState()));
+ const [state, setState] = useState(ensureSchema());
+useEffect(() => { fetchServerState().then(setState); }, []);
+
+  const activeDoctors = Object.values(state.doctorDirectory).filter((d) => d.active);
+
+  const assign = (roomId, doctorId) => {
+    const doc = state.doctorDirectory[doctorId] || null;
+    const next = {
+      ...state,
+      assigned: {
+        ...state.assigned,
+        [roomId]: doc
+          ? { id: doc.id, name: doc.name, department: doc.specialty || "General" }
+          : null,
+      },
+    };
+    saveState(next, { role: "ADMIN", action: "assignDoctor", roomId, doctorId });
+    setState(next);
+  };
+
+  const endSession = (roomId) => {
+    const summary = {
+      served: state.nowServing[roomId] || 0,
+      durationMin: state.sessions[roomId]?.startedAt
+        ? Math.round((Date.now() - state.sessions[roomId].startedAt) / 60000)
+        : 0,
+    };
+    const next = {
+      ...state,
+      assigned: { ...state.assigned, [roomId]: null }, // hide from Lobby
+      sessions: { ...state.sessions, [roomId]: null },
+      nowServing: { ...state.nowServing, [roomId]: null },
+      upNext: { ...state.upNext, [roomId]: null },
+      queues: { ...state.queues, [roomId]: [] },
+      customCall: { ...state.customCall, [roomId]: null },
+      status: { ...state.status, [roomId]: "SESSION ENDED" },
+    };
+    saveState(next, { role: "ADMIN", action: "endSession", roomId, summary });
+    setState(next);
+  };
+
+  return (
+    <div className="min-h-screen bg-neutral-50 text-neutral-900 p-6">
+      <div className="max-w-5xl mx-auto space-y-6">
+        <h1 className="text-2xl font-bold">Admin — Room Overview</h1>
+
+        <div className="rounded-xl border bg-white p-4 shadow-sm">
+          <h2 className="font-semibold mb-3">Assign Doctors</h2>
+          <div className="grid md:grid-cols-2 gap-3">
+            {ROOM_IDS.map((r) => (
+              <div key={r} className="flex items-center gap-2">
+                <div className="w-12 font-mono">{r}</div>
+                <select
+                  className="border rounded px-2 py-1 flex-1"
+                  value={state.assigned[r]?.id || ""}
+                  onChange={(e) => assign(r, e.target.value || null)}
+                >
+                  <option value="">— Unassigned —</option>
+                  {activeDoctors.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name} ({d.specialty || "General"})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="px-3 py-1 rounded bg-red-600 text-white cursor-pointer active:scale-[.98]"
+                  onClick={() => endSession(r)}
+                >
+                  End
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="rounded-xl border bg-white p-4 shadow-sm">
+          <h2 className="font-semibold mb-3">Room Overview</h2>
+          <div className="grid grid-cols-12 border-b py-2 font-semibold">
+            <div className="col-span-2">Room</div>
+            <div className="col-span-4">Assigned</div>
+            <div className="col-span-2">Status</div>
+            <div className="col-span-2">Now</div>
+            <div className="col-span-2">Next</div>
+          </div>
+          {ROOM_IDS.map((r) => (
+            <div key={r} className="grid grid-cols-12 py-2 border-b last:border-b-0">
+              <div className="col-span-2 font-mono">{r}</div>
+              <div className="col-span-4">
+                {state.assigned[r]?.name || <span className="opacity-60">Unassigned</span>}
+              </div>
+              <div className="col-span-2">{state.status[r]}</div>
+              <div className="col-span-2">{state.nowServing[r] ?? "—"}</div>
+              <div className="col-span-2">{state.upNext[r] ?? "—"}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------- Super-Admin Portal -------------------- */
+function SuperAdminPortal() {
+ // const [state, setState] = useState(loadState());
+ const [state, setState] = useState(ensureSchema());
+useEffect(() => { fetchServerState().then(setState); }, []);
+
+  const [form, setForm] = useState({ name: "", specialty: "" });
+
+  // Room credential edits
+  const saveCred = (roomId, field, value) => {
+    const next = {
+      ...state,
+      roomCredentials: {
+        ...state.roomCredentials,
+        [roomId]: { ...state.roomCredentials[roomId], [field]: value },
+      },
+    };
+    saveState(next, { role: "SUPERADMIN", action: "roomCredentialChange", roomId, field });
+    setState(next);
+  };
+
+  // Doctor directory CRUD
+  const addDoctor = () => {
+    const id = `doc_${Date.now()}`;
+    const name = form.name.trim();
+    if (!name) return;
+    const specialty = form.specialty.trim();
+    const next = {
+      ...state,
+      doctorDirectory: {
+        ...state.doctorDirectory,
+        [id]: { id, name, specialty, active: true },
+      },
+    };
+    saveState(next, { role: "SUPERADMIN", action: "doctorAdd", id });
+    setState(next);
+    setForm({ name: "", specialty: "" });
+  };
+
+  const toggleActive = (id, active) => {
+    const next = {
+      ...state,
+      doctorDirectory: {
+        ...state.doctorDirectory,
+        [id]: { ...state.doctorDirectory[id], active },
+      },
+    };
+    saveState(next, {
+      role: "SUPERADMIN",
+      action: active ? "doctorReactivate" : "doctorDeactivate",
+      id,
+    });
+    setState(next);
+  };
+
+  const editDoctor = (id) => {
+    const name = prompt("Name", state.doctorDirectory[id].name) ?? state.doctorDirectory[id].name;
+    const specialty =
+      prompt("Specialty", state.doctorDirectory[id].specialty || "") ??
+      (state.doctorDirectory[id].specialty || "");
+    const next = {
+      ...state,
+      doctorDirectory: {
+        ...state.doctorDirectory,
+        [id]: { ...state.doctorDirectory[id], name, specialty },
+      },
+    };
+    saveState(next, { role: "SUPERADMIN", action: "doctorEdit", id });
+    setState(next);
+  };
+
+  const delDoctor = (id) => {
+    const isAssigned = ROOM_IDS.some((r) => state.assigned[r]?.id === id);
+    if (isAssigned) {
+      alert("Cannot delete: doctor is assigned to a room.");
+      return;
+    }
+    const next = { ...state };
+    delete next.doctorDirectory[id];
+    saveState(next, { role: "SUPERADMIN", action: "doctorDelete", id });
+    setState(next);
+  };
+
+  const updateChime = (patch) => {
+    const next = { ...state, chime: { ...state.chime, ...patch } };
+    saveState(next, { role: "SUPERADMIN", action: "chimeUpdate", patch });
+    setState(next);
+  };
+  const testChime = () => {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new Ctx();
+      const vol = ctx.createGain();
+      vol.gain.value = state.chime?.volume ?? 0.15;
+      vol.connect(ctx.destination);
+      const beep = (t, f) => {
+        const o = ctx.createOscillator();
+        o.type = "sine";
+        o.frequency.value = f;
+        o.connect(vol);
+        o.start(t);
+        o.stop(t + 0.15);
+      };
+      const t0 = ctx.currentTime + 0.01;
+      beep(t0, 880);
+      beep(t0 + 0.25, 880);
+    } catch {}
+  };
+
+  return (
+    <div className="min-h-screen bg-neutral-50 text-neutral-900 p-6">
+      <div className="max-w-5xl mx-auto space-y-6">
+        <h1 className="text-2xl font-bold">Super-Admin</h1>
+
+        {/* Doctor Directory (top) */}
+        <div className="rounded-xl border bg-white p-4 shadow-sm">
+          <h2 className="font-semibold mb-3">Doctor Directory</h2>
+          <div className="flex gap-2 mb-3">
+            <input
+              className="border rounded px-2 py-1 flex-1"
+              placeholder="Name"
+              value={form.name}
+              onChange={(e) => setForm({ ...form, name: e.target.value })}
+            />
+            <input
+              className="border rounded px-2 py-1 flex-1"
+              placeholder="Specialty (optional)"
+              value={form.specialty}
+              onChange={(e) => setForm({ ...form, specialty: e.target.value })}
+            />
+            <button className="px-3 py-1 bg-green-600 text-white rounded" onClick={addDoctor}>
+              Add
+            </button>
+          </div>
+          <div className="divide-y">
+            {Object.values(state.doctorDirectory).map((d) => (
+              <div key={d.id} className="py-2 flex items-center justify-between">
+                <div>
+                  <div className="font-medium">{d.name}</div>
+                  <div className="text-sm opacity-70">
+                    {d.specialty || "General"} • {d.active ? "Active" : "Inactive"}
+                  </div>
+                </div>
+                <div className="flex gap-2">
+                  <button className="px-3 py-1 bg-blue-600 text-white rounded" onClick={() => editDoctor(d.id)}>
+                    Edit
+                  </button>
+                  {d.active ? (
+                    <button
+                      className="px-3 py-1 bg-yellow-600 text-white rounded"
+                      onClick={() => toggleActive(d.id, false)}
+                    >
+                      Deactivate
+                    </button>
+                  ) : (
+                    <button
+                      className="px-3 py-1 bg-green-600 text-white rounded"
+                      onClick={() => toggleActive(d.id, true)}
+                    >
+                      Reactivate
+                    </button>
+                  )}
+                  <button className="px-3 py-1 bg-red-600 text-white rounded" onClick={() => delDoctor(d.id)}>
+                    Delete
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Chime Settings (middle) */}
+        <div className="rounded-xl border bg-white p-4 shadow-sm">
+          <h2 className="font-semibold mb-3">Chime Settings</h2>
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={!!state.chime?.enabled}
+                onChange={(e) => updateChime({ enabled: e.target.checked })}
+              />
+              Enabled
+            </label>
+            <label className="flex items-center gap-2">
+              <span>Volume</span>
+              <input
+                type="range"
+                min="0"
+                max="1"
+                step="0.01"
+                value={state.chime?.volume ?? 0.15}
+                onChange={(e) => updateChime({ volume: parseFloat(e.target.value) })}
+              />
+              <span className="w-10 text-right">{(state.chime?.volume ?? 0.15).toFixed(2)}</span>
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={!!state.chime?.doNotDisturb}
+                onChange={(e) => updateChime({ doNotDisturb: e.target.checked })}
+              />
+              Do Not Disturb
+            </label>
+          </div>
+          <div className="flex flex-wrap items-end gap-3 mt-3">
+            <label className="flex items-center gap-2">
+              Quiet Hours start
+              <input
+                type="time"
+                value={state.chime?.dndStart || "22:00"}
+                onChange={(e) => updateChime({ dndStart: e.target.value })}
+                className="border rounded px-2 py-1"
+              />
+            </label>
+            <label className="flex items-center gap-2">
+              end
+              <input
+                type="time"
+                value={state.chime?.dndEnd || "07:00"}
+                onChange={(e) => updateChime({ dndEnd: e.target.value })}
+                className="border rounded px-2 py-1"
+              />
+            </label>
+            <button className="px-3 py-1 bg-blue-600 text-white rounded" onClick={testChime}>
+              Test Sound
+            </button>
+          </div>
+        </div>
+
+        {/* Room Credentials (bottom, compact) */}
+        <div className="rounded-xl border bg-white p-4 shadow-sm">
+          <h2 className="font-semibold mb-3">Room Credentials</h2>
+          <div className="grid md:grid-cols-3 gap-3">
+            {ROOM_IDS.map((r) => (
+              <div key={r} className="border rounded p-2">
+                <div className="font-mono font-semibold mb-1">{r}</div>
+                <div className="flex items-center gap-2 mb-2">
+                  <span className="text-xs opacity-70">User</span>
+                  <input
+                    className="border rounded px-2 py-1 w-full text-sm"
+                    value={state.roomCredentials[r].username}
+                    onChange={(e) => saveCred(r, "username", e.target.value)}
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs opacity-70">Pass</span>
+                  <input
+                    className="border rounded px-2 py-1 w-full text-sm"
+                    value={state.roomCredentials[r].password}
+                    onChange={(e) => saveCred(r, "password", e.target.value)}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------- Doctor Portal -------------------- */
+function DoctorPortal() {
+ // const [state, setState] = useState(loadState());
+ const [state, setState] = useState(ensureSchema());
+useEffect(() => { fetchServerState().then(setState); }, []);
+
+  const room = localStorage.getItem("n1_room") || "R01";
+  const play = useChime(state.chime);
+  const assigned = state.assigned[room];
+
+  useEffect(() => {
+    const onMsg = () => setState(loadState());
+    let bc;
+    try {
+      bc = new BroadcastChannel("n1_sync");
+      bc.onmessage = onMsg;
+    } catch {}
+    window.addEventListener("storage", onMsg);
+    return () => {
+      if (bc) bc.close();
+      window.removeEventListener("storage", onMsg);
+    };
+  }, []);
+
+  const setAndSave = (next, audit) => {
+    saveState(next, audit);
+    setState(next);
+  };
+
+  const startSession = () => {
+    const next = {
+      ...state,
+      sessions: { ...state.sessions, [room]: { startedAt: Date.now() } },
+      nowServing: { ...state.nowServing, [room]: 1 },
+      upNext: { ...state.upNext, [room]: 2 },
+      queues: { ...state.queues, [room]: [2, 3, 4, 5] },
+      status: { ...state.status, [room]: "SESSION STARTED" },
+      customCall: { ...state.customCall, [room]: null },
+    };
+    setAndSave(next, { role: "DOCTOR", action: "startSession", room });
+    play("CALLING", { force: true });
+  };
+
+  const endSession = () => {
+    const next = {
+      ...state,
+      sessions: { ...state.sessions, [room]: null },
+      nowServing: { ...state.nowServing, [room]: null },
+      upNext: { ...state.upNext, [room]: null },
+      queues: { ...state.queues, [room]: [] },
+      status: { ...state.status, [room]: "SESSION ENDED" },
+      customCall: { ...state.customCall, [room]: null },
+    };
+    setAndSave(next, { role: "DOCTOR", action: "endSession", room });
+    play("CALLING", { force: true });
+  };
+
+  const nextToken = () => {
+    const now = (state.nowServing[room] || 0) + 1;
+    const q = [...(state.queues[room] || [])];
+    q.shift();
+    const nextNo = now + 1;
+    const next = {
+      ...state,
+      nowServing: { ...state.nowServing, [room]: now },
+      upNext: { ...state.upNext, [room]: nextNo },
+      queues: { ...state.queues, [room]: q },
+      status: { ...state.status, [room]: "CALLING" },
+      customCall: { ...state.customCall, [room]: null },
+    };
+    setAndSave(next, { role: "DOCTOR", action: "next", room, now });
+    play("CALLING", { force: true });
+  };
+
+  const prevToken = () => {
+    const now = Math.max(1, (state.nowServing[room] || 1) - 1);
+    const nextNo = now + 1;
+    const next = {
+      ...state,
+      nowServing: { ...state.nowServing, [room]: now },
+      upNext: { ...state.upNext, [room]: nextNo },
+      status: { ...state.status, [room]: "CALLING" },
+      customCall: { ...state.customCall, [room]: null },
+    };
+    setAndSave(next, { role: "DOCTOR", action: "previous", room, now });
+    play("CALLING", { force: true });
+  };
+
+  const pauseResume = () => {
+    const cur = state.status[room];
+    const nextStatus = cur === "PAUSED" ? "AVAILABLE" : "PAUSED";
+    const next = { ...state, status: { ...state.status, [room]: nextStatus } };
+    setAndSave(next, { role: "DOCTOR", action: nextStatus === "PAUSED" ? "pause" : "resume", room });
+    play("CALLING", { force: true });
+  };
+
+  const recall = () => {
+    const next = { ...state, status: { ...state.status, [room]: "RECALL" } };
+    setAndSave(next, { role: "DOCTOR", action: "recall", room });
+    play("RECALL", { force: true });
+  };
+
+  const customCall = () => {
+    const value = prompt("Custom token to call?");
+    if (!value) return;
+    const next = {
+      ...state,
+      customCall: { ...state.customCall, [room]: value },
+      status: { ...state.status, [room]: "CALLING" },
+    };
+    setAndSave(next, { role: "DOCTOR", action: "customCall", room, value });
+    play("CALLING", { force: true });
+  };
+
+  return (
+    <div className="min-h-screen bg-neutral-50 text-neutral-900 p-6">
+      <div className="max-w-3xl mx-auto space-y-4">
+        <h1 className="text-2xl font-bold">Doctor Portal — {room}</h1>
+        <div className="rounded border bg-white p-4">
+          <div className="font-semibold">Assigned Doctor</div>
+          <div>
+            {assigned ? (
+              `${assigned.name} (${assigned.department || "General"})`
+            ) : (
+              <span className="opacity-60">No doctor assigned</span>
+            )}
+          </div>
+        </div>
+        <div className="rounded border bg-white p-4 flex flex-wrap gap-2">
+          <button className="px-3 py-1 rounded bg-green-600 text-white" onClick={startSession}>
+            Start Session
+          </button>
+          <button className="px-3 py-1 rounded bg-red-600 text-white" onClick={endSession}>
+            End Session
+          </button>
+          <button className="px-3 py-1 rounded bg-blue-600 text-white" onClick={nextToken}>
+            Next
+          </button>
+          <button className="px-3 py-1 rounded bg-blue-500 text-white" onClick={prevToken}>
+            Previous
+          </button>
+          <button className="px-3 py-1 rounded bg-yellow-600 text-white" onClick={pauseResume}>
+            Pause/Resume
+          </button>
+          <button className="px-3 py-1 rounded bg-indigo-600 text-white" onClick={recall}>
+            Recall
+          </button>
+          <button className="px-3 py-1 rounded bg-purple-600 text-white" onClick={customCall}>
+            Custom Call
+          </button>
+        </div>
+        <div className="rounded border bg-white p-4">
+          <div>
+            Now Serving:{" "}
+            <span className="font-bold">{state.customCall[room] ?? state.nowServing[room] ?? "—"}</span>
+          </div>
+          <div>
+            Up Next: <span className="font-bold">{state.upNext[room] ?? "—"}</span>
+          </div>
+          <div>
+            Status: <span className="font-bold">{state.status[room]}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------- TopNav + Login + Guards + Router -------------------- */
+function TopNav() {
+  const logout = () => {
+    localStorage.removeItem("n1_role");
+    localStorage.removeItem("n1_room");
+    window.location.href = "/N1/login";
+  };
+  const role = localStorage.getItem("n1_role");
+  const room = localStorage.getItem("n1_room");
+  return (
+    <div className="w-full bg-black text-white px-4 py-2 flex items-center justify-between">
+      <div className="text-sm opacity-80">
+        N1 v{APP_VERSION} •{" "}
+        {role ? `Role: ${role}${role === "DOCTOR" && room ? ` • Room: ${room}` : ""}` : "Not signed in"}
+      </div>
+      <div className="space-x-3 text-sm">
+        <Link className="underline" to="/lobby">
+          Lobby
+        </Link>
+        <Link className="underline" to="/superadmin">
+          Super-Admin
+        </Link>
+        <Link className="underline" to="/admin">
+          Admin
+        </Link>
+        <Link className="underline" to="/doctor">
+          Doctor
+        </Link>
+        {role && (
+          <button className="underline" onClick={logout}>
+            Logout
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function LoginPage() {
+  const [state] = useState(loadState());
+  const [role, setRole] = useState("DOCTOR");
+  const [room, setRoom] = useState("R01");
+  const [user, setUser] = useState("");
+  const [pass, setPass] = useState("");
+  const [error, setError] = useState("");
+
+  const submit = (e) => {
+    e.preventDefault();
+    setError("");
+
+    if (role === "ADMIN") {
+      if (user === "admin" && pass === "admin") {
+        localStorage.setItem("n1_role", "ADMIN");
+        window.location.href = "/N1/admin";
+        return;
+      }
+      setError("Invalid ADMIN credentials (admin/admin)");
+      return;
+    }
+
+    if (role === "DOCTOR") {
+      const creds = state.roomCredentials?.[room];
+      if (creds && user === creds.username && pass === creds.password) {
+        localStorage.setItem("n1_role", "DOCTOR");
+        localStorage.setItem("n1_room", room);
+        window.location.href = "/N1/doctor";
+        return;
+      }
+      setError("Invalid room credentials for selected room");
+      return;
+    }
+
+    if (role === "SUPERADMIN") {
+      if (user === "root" && pass === "root") {
+        localStorage.setItem("n1_role", "SUPERADMIN");
+        window.location.href = "/N1/superadmin";
+        return;
+      }
+      setError("Invalid SUPERADMIN (root/root)");
+      return;
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-neutral-50 text-neutral-900 p-6">
+      <div className="max-w-md mx-auto">
+        <h1 className="text-2xl font-bold mb-4">Login</h1>
+        <form onSubmit={submit} className="space-y-3 bg-white border rounded-xl p-4">
+          <div>
+            <label className="block text-sm font-medium">Role</label>
+            <select className="border rounded px-2 py-1 w-full" value={role} onChange={(e) => setRole(e.target.value)}>
+              <option>DOCTOR</option>
+              <option>ADMIN</option>
+              <option>SUPERADMIN</option>
+            </select>
+          </div>
+          {role === "DOCTOR" && (
+            <div>
+              <label className="block text-sm font-medium">Room</label>
+              <select className="border rounded px-2 py-1 w-full" value={room} onChange={(e) => setRoom(e.target.value)}>
+                {ROOM_IDS.map((r) => (
+                  <option key={r}>{r}</option>
+                ))}
+              </select>
+            </div>
+          )}
+          <div>
+            <label className="block text-sm font-medium">Username</label>
+            <input
+              className="border rounded px-2 py-1 w-full"
+              value={user}
+              onChange={(e) => setUser(e.target.value)}
+              placeholder={role === "DOCTOR" ? "room_r01" : role === "ADMIN" ? "admin" : "root"}
+            />
+          </div>
+          <div>
+            <label className="block text-sm font-medium">Password</label>
+            <input
+              type="password"
+              className="border rounded px-2 py-1 w-full"
+              value={pass}
+              onChange={(e) => setPass(e.target.value)}
+              placeholder={role === "DOCTOR" ? "room_r01" : role === "ADMIN" ? "admin" : "root"}
+            />
+          </div>
+          {error && <div className="text-red-600 text-sm">{error}</div>}
+          <button type="submit" className="px-3 py-2 bg-blue-600 text-white rounded w-full">
+            Sign in
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function Guard({ role, children }) {
+  const current = localStorage.getItem("n1_role");
+  const room = localStorage.getItem("n1_room");
+  if (!role) return children;
+  if (role === "DOCTOR") {
+    return current === "DOCTOR" && room ? children : <Navigate to="/login" replace />;
+  }
+  return current === role ? children : <Navigate to="/login" replace />;
+}
